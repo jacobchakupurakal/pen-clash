@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ROOFTOP // RUNNER</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a12;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    color: #e0e0ff;
+    user-select: none;
+  }
+  #game-container {
+    width: 100vw;
+    height: 100vh;
+    position: relative;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  /* HUD */
+  #hud {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10;
+  }
+  .top-bar {
+    display: flex;
+    justify-content: space-between;
+    padding: 18px 28px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.7), transparent);
+  }
+  .stat {
+    text-align: center;
+  }
+  .stat-label {
+    font-size: 11px;
+    letter-spacing: 2px;
+    color: #8899cc;
+    text-transform: uppercase;
+  }
+  .stat-value {
+    font-size: 28px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 0 12px rgba(100,160,255,0.6);
+  }
+  .time-critical { color: #ff5555 !important; animation: pulse 0.6s infinite; }
+  @keyframes pulse { 50% { opacity: 0.6; } }
+
+  .center-info {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    text-align: center;
+    display: none;
+  }
+  .center-info h1 {
+    font-size: 48px;
+    letter-spacing: 6px;
+    margin-bottom: 8px;
+    text-shadow: 0 0 30px #4488ff;
+  }
+  .center-info p { font-size: 16px; color: #aaccff; margin-bottom: 24px; }
+  .btn {
+    pointer-events: auto;
+    background: linear-gradient(135deg, #2266ff, #00aaff);
+    border: none;
+    color: white;
+    padding: 14px 36px;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 2px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: transform 0.15s, box-shadow 0.15s;
+  }
+  .btn:hover {
+    transform: scale(1.05);
+    box-shadow: 0 0 25px rgba(50,150,255,0.7);
+  }
+
+  #jump-status {
+    position: absolute;
+    bottom: 90px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 13px;
+    letter-spacing: 2px;
+    color: #88aaff;
+  }
+  #controls-hint {
+    position: absolute;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 12px;
+    color: #6677aa;
+    letter-spacing: 1px;
+  }
+  #best {
+    position: absolute;
+    top: 90px;
+    right: 28px;
+    font-size: 13px;
+    color: #88aaff;
+  }
+  #time-bonus {
+    position: absolute;
+    top: 40%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 32px;
+    font-weight: 700;
+    color: #00ffaa;
+    text-shadow: 0 0 20px #00ffaa;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.3s;
+  }
+  #crosshair {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 8px;
+    height: 8px;
+    border: 2px solid rgba(255,255,255,0.5);
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="game-container">
+  <div id="hud">
+    <div class="top-bar">
+      <div class="stat">
+        <div class="stat-label">Distance</div>
+        <div class="stat-value" id="distance">0 m</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Time remaining</div>
+        <div class="stat-value" id="time">45.0s</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Jumps</div>
+        <div class="stat-value" id="jumps">DOUBLE READY</div>
+      </div>
+    </div>
+
+    <div id="best">BEST 0 m</div>
+    <div id="jump-status">WASD Move · SPACE Jump / Double · SHIFT Sprint</div>
+    <div id="controls-hint">C Camera · R Restart · ESC Pause · Click to capture mouse</div>
+    <div id="time-bonus">+ TIME BONUS</div>
+    <div id="crosshair"></div>
+
+    <div class="center-info" id="start-screen">
+      <h1>ROOFTOP // RUNNER</h1>
+      <p>OWN THE ROOFTOPS.<br>
+      Build momentum · Clear the gaps · Chain your jumps.<br>
+      Land on a new roof to earn extra time. One fall ends the run.</p>
+      <button class="btn" id="start-btn">START RUN →</button>
+    </div>
+
+    <div class="center-info" id="gameover-screen" style="display:none;">
+      <h1>RUN ENDED</h1>
+      <p id="final-distance">Distance: 0 m</p>
+      <button class="btn" id="restart-btn">RESTART →</button>
+    </div>
+
+    <div class="center-info" id="pause-screen" style="display:none;">
+      <h1>PAUSED</h1>
+      <button class="btn" id="resume-btn">RESUME</button>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ====================== GAME STATE ======================
+const state = {
+  running: false,
+  paused: false,
+  distance: 0,
+  best: parseInt(localStorage.getItem('rooftop_best') || '0'),
+  timeLeft: 45,
+  jumpsLeft: 2,
+  onGround: false,
+  velocity: new THREE.Vector3(),
+  speed: 0,
+  maxSpeed: 18,
+  sprintMult: 1.55,
+  jumpForce: 11.5,
+  gravity: 28,
+  lastRoofId: -1,
+  roofsLanded: 0
+};
+
+// ====================== THREE SETUP ======================
+const container = document.getElementById('game-container');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a18);
+scene.fog = new THREE.Fog(0x0a0a18, 40, 180);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 300);
+camera.position.set(0, 8, 12);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+container.appendChild(renderer.domElement);
+
+// Lights
+const ambient = new THREE.AmbientLight(0x334466, 0.6);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffeedd, 1.1);
+dirLight.position.set(30, 60, 20);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.set(2048, 2048);
+dirLight.shadow.camera.near = 10;
+dirLight.shadow.camera.far = 150;
+dirLight.shadow.camera.left = -50;
+dirLight.shadow.camera.right = 50;
+dirLight.shadow.camera.top = 50;
+dirLight.shadow.camera.bottom = -50;
+scene.add(dirLight);
+
+const hemi = new THREE.HemisphereLight(0x4488ff, 0x112233, 0.4);
+scene.add(hemi);
+
+// ====================== PLAYER (Cool School Boy) ======================
+const player = new THREE.Group();
+player.position.set(0, 5, 0);
+
+// Body proportions - school boy
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0x1a3a6e, roughness: 0.7 }); // navy blazer
+const pantsMat = new THREE.MeshStandardMaterial({ color: 0x222233, roughness: 0.8 });
+const skinMat = new THREE.MeshStandardMaterial({ color: 0xf0c8a0, roughness: 0.6 });
+const hairMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.9 });
+const shoeMat = new THREE.MeshStandardMaterial({ color: 0x111111 });
+const bagMat = new THREE.MeshStandardMaterial({ color: 0x8b0000, roughness: 0.7 }); // red backpack
+
+// Torso (blazer)
+const torso = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.85, 0.4), bodyMat);
+torso.position.y = 1.15;
+torso.castShadow = true;
+player.add(torso);
+
+// Collar / shirt peek
+const collar = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.18, 0.42), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+collar.position.y = 1.55;
+player.add(collar);
+
+// Head
+const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.48, 0.48), skinMat);
+head.position.y = 1.9;
+head.castShadow = true;
+player.add(head);
+
+// Cool messy hair
+const hair = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.22, 0.52), hairMat);
+hair.position.y = 2.12;
+player.add(hair);
+const fringe = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.12, 0.2), hairMat);
+fringe.position.set(0, 2.05, 0.22);
+player.add(fringe);
+
+// Cool sunglasses
+const glasses = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.1, 0.08), new THREE.MeshStandardMaterial({ color: 0x111122, metalness: 0.8 }));
+glasses.position.set(0, 1.95, 0.25);
+player.add(glasses);
+
+// Arms
+const armGeo = new THREE.BoxGeometry(0.18, 0.7, 0.18);
+const leftArm = new THREE.Mesh(armGeo, bodyMat);
+leftArm.position.set(-0.48, 1.15, 0);
+leftArm.castShadow = true;
+player.add(leftArm);
+const rightArm = new THREE.Mesh(armGeo, bodyMat);
+rightArm.position.set(0.48, 1.15, 0);
+rightArm.castShadow = true;
+player.add(rightArm);
+
+// Hands
+const handGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
+const leftHand = new THREE.Mesh(handGeo, skinMat);
+leftHand.position.set(-0.48, 0.75, 0);
+player.add(leftHand);
+const rightHand = new THREE.Mesh(handGeo, skinMat);
+rightHand.position.set(0.48, 0.75, 0);
+player.add(rightHand);
+
+// Legs
+const legGeo = new THREE.BoxGeometry(0.22, 0.75, 0.22);
+const leftLeg = new THREE.Mesh(legGeo, pantsMat);
+leftLeg.position.set(-0.18, 0.4, 0);
+leftLeg.castShadow = true;
+player.add(leftLeg);
+const rightLeg = new THREE.Mesh(legGeo, pantsMat);
+rightLeg.position.set(0.18, 0.4, 0);
+rightLeg.castShadow = true;
+player.add(rightLeg);
+
+// Shoes
+const shoeGeo = new THREE.BoxGeometry(0.24, 0.14, 0.32);
+const leftShoe = new THREE.Mesh(shoeGeo, shoeMat);
+leftShoe.position.set(-0.18, 0.05, 0.04);
+player.add(leftShoe);
+const rightShoe = new THREE.Mesh(shoeGeo, shoeMat);
+rightShoe.position.set(0.18, 0.05, 0.04);
+player.add(rightShoe);
+
+// Cool red backpack
+const bag = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.65, 0.25), bagMat);
+bag.position.set(0, 1.25, -0.32);
+bag.castShadow = true;
+player.add(bag);
+// straps
+const strapL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.5, 0.06), new THREE.MeshStandardMaterial({ color: 0x550000 }));
+strapL.position.set(-0.22, 1.4, -0.15);
+player.add(strapL);
+const strapR = strapL.clone();
+strapR.position.x = 0.22;
+player.add(strapR);
+
+scene.add(player);
+
+// Simple running animation
+let runCycle = 0;
+function animatePlayer(dt, isMoving, isSprinting) {
+  if (!isMoving) {
+    leftLeg.rotation.x = 0;
+    rightLeg.rotation.x = 0;
+    leftArm.rotation.x = 0;
+    rightArm.rotation.x = 0;
+    return;
+  }
+  const speed = isSprinting ? 14 : 9;
+  runCycle += dt * speed;
+  const swing = Math.sin(runCycle) * 0.7;
+  leftLeg.rotation.x = swing;
+  rightLeg.rotation.x = -swing;
+  leftArm.rotation.x = -swing * 0.8;
+  rightArm.rotation.x = swing * 0.8;
+  // slight bounce
+  torso.position.y = 1.15 + Math.abs(Math.sin(runCycle * 2)) * 0.04;
+}
+
+// ====================== WORLD / ROOFTOPS ======================
+const roofs = [];
+const roofMaterial = new THREE.MeshStandardMaterial({ 
+  color: 0x2a2a3a, 
+  roughness: 0.85,
+  metalness: 0.1
+});
+const edgeMaterial = new THREE.MeshStandardMaterial({ color: 0x111122 });
+const accentMaterial = new THREE.MeshStandardMaterial({ color: 0x334455 });
+
+function createRoof(x, z, width, depth, height = 0) {
+  const group = new THREE.Group();
+  group.position.set(x, height, z);
+
+  // Main platform
+  const platform = new THREE.Mesh(
+    new THREE.BoxGeometry(width, 0.6, depth),
+    roofMaterial
+  );
+  platform.position.y = 0.3;
+  platform.receiveShadow = true;
+  platform.castShadow = true;
+  group.add(platform);
+
+  // Edge trim
+  const edgeH = 0.25;
+  const edges = [
+    new THREE.BoxGeometry(width + 0.2, edgeH, 0.2),
+    new THREE.BoxGeometry(width + 0.2, edgeH, 0.2),
+    new THREE.BoxGeometry(0.2, edgeH, depth),
+    new THREE.BoxGeometry(0.2, edgeH, depth)
+  ];
+  const edgePositions = [
+    [0, 0.7, depth/2],
+    [0, 0.7, -depth/2],
+    [width/2, 0.7, 0],
+    [-width/2, 0.7, 0]
+  ];
+  edges.forEach((geo, i) => {
+    const e = new THREE.Mesh(geo, edgeMaterial);
+    e.position.set(...edgePositions[i]);
+    group.add(e);
+  });
+
+  // Some rooftop machinery / AC units for vaulting feel
+  if (Math.random() > 0.4) {
+    const unit = new THREE.Mesh(
+      new THREE.BoxGeometry(1.2 + Math.random(), 1.1, 1.4 + Math.random()),
+      accentMaterial
+    );
+    unit.position.set(
+      (Math.random() - 0.5) * (width - 2),
+      1.1,
+      (Math.random() - 0.5) * (depth - 2)
+    );
+    unit.castShadow = true;
+    group.add(unit);
+  }
+
+  // Vent pipes
+  if (Math.random() > 0.5) {
+    const pipe = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.2, 0.2, 1.4, 8),
+      new THREE.MeshStandardMaterial({ color: 0x555566 })
+    );
+    pipe.position.set(
+      (Math.random() - 0.5) * (width - 1.5),
+      1.3,
+      (Math.random() - 0.5) * (depth - 1.5)
+    );
+    group.add(pipe);
+  }
+
+  group.userData = { width, depth, id: roofs.length };
+  scene.add(group);
+  roofs.push(group);
+  return group;
+}
+
+// Generate initial rooftops
+function generateWorld() {
+  // Clear old
+  roofs.forEach(r => scene.remove(r));
+  roofs.length = 0;
+
+  // Starting roof
+  createRoof(0, 0, 18, 14, 0);
+
+  // Generate a path of roofs going forward (+Z)
+  let z = 16;
+  let x = 0;
+  for (let i = 0; i < 40; i++) {
+    const w = 10 + Math.random() * 10;
+    const d = 9 + Math.random() * 8;
+    const gap = 4.5 + Math.random() * 5.5; // jumpable gaps
+    const heightVar = (Math.random() - 0.5) * 2.5;
+
+    x += (Math.random() - 0.5) * 8; // slight side variation
+    x = Math.max(-12, Math.min(12, x));
+
+    createRoof(x, z, w, d, heightVar);
+    z += d/2 + gap + (Math.random() * 2);
+  }
+}
+
+// City skyline background (simple boxes)
+function createSkyline() {
+  const skyMat = new THREE.MeshStandardMaterial({ color: 0x151525, roughness: 1 });
+  for (let i = 0; i < 60; i++) {
+    const h = 15 + Math.random() * 50;
+    const w = 4 + Math.random() * 8;
+    const building = new THREE.Mesh(new THREE.BoxGeometry(w, h, w), skyMat);
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 80 + Math.random() * 100;
+    building.position.set(
+      Math.cos(angle) * dist,
+      h/2 - 10,
+      Math.sin(angle) * dist + 40
+    );
+    scene.add(building);
+  }
+}
+createSkyline();
+
+// Ground plane far below (death)
+const deathPlane = new THREE.Mesh(
+  new THREE.PlaneGeometry(400, 400),
+  new THREE.MeshBasicMaterial({ color: 0x050510, transparent: true, opacity: 0.3 })
+);
+deathPlane.rotation.x = -Math.PI / 2;
+deathPlane.position.y = -25;
+scene.add(deathPlane);
+
+// ====================== CONTROLS ======================
+const keys = {};
+const controls = new PointerLockControls(camera, renderer.domElement);
+
+document.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR' && state.running) restart();
+  if (e.code === 'Escape') togglePause();
+  if (e.code === 'KeyC') {
+    // quick camera distance toggle
+    camera.position.z = camera.position.z > 10 ? 6 : 12;
+  }
+});
+document.addEventListener('keyup', e => keys[e.code] = false);
+
+renderer.domElement.addEventListener('click', () => {
+  if (state.running && !state.paused) controls.lock();
+});
+
+controls.addEventListener('lock', () => {});
+controls.addEventListener('unlock', () => {
+  if (state.running && !state.paused) {
+    // optional: auto pause on unlock
+  }
+});
+
+// ====================== PHYSICS & GAME LOGIC ======================
+const playerRadius = 0.4;
+const playerHeight = 1.9;
+
+function checkGround() {
+  const pos = player.position;
+  let onAnyRoof = false;
+  let currentRoofId = -1;
+
+  for (const roof of roofs) {
+    const rw = roof.userData.width / 2;
+    const rd = roof.userData.depth / 2;
+    const rx = roof.position.x;
+    const rz = roof.position.z;
+    const ry = roof.position.y + 0.6; // top of platform
+
+    if (pos.x > rx - rw - 0.3 && pos.x < rx + rw + 0.3 &&
+        pos.z > rz - rd - 0.3 && pos.z < rz + rd + 0.3) {
+      // above this roof
+      if (pos.y >= ry - 0.4 && pos.y <= ry + 1.2 && state.velocity.y <= 0.5) {
+        // snap to ground
+        player.position.y = ry;
+        state.velocity.y = 0;
+        onAnyRoof = true;
+        currentRoofId = roof.userData.id;
+
+        // Time bonus for new roof
+        if (currentRoofId !== state.lastRoofId && state.lastRoofId !== -1) {
+          state.timeLeft = Math.min(60, state.timeLeft + 3.5);
+          showTimeBonus();
+          state.roofsLanded++;
+        }
+        state.lastRoofId = currentRoofId;
+        break;
+      }
+    }
+  }
+
+  state.onGround = onAnyRoof;
+  if (onAnyRoof) {
+    state.jumpsLeft = 2;
+  }
+  return onAnyRoof;
+}
+
+function showTimeBonus() {
+  const el = document.getElementById('time-bonus');
+  el.style.opacity = '1';
+  setTimeout(() => el.style.opacity = '0', 700);
+}
+
+function updatePlayer(dt) {
+  if (!state.running || state.paused) return;
+
+  // Movement input relative to camera yaw
+  const forward = new THREE.Vector3();
+  const right = new THREE.Vector3();
+  camera.getWorldDirection(forward);
+  forward.y = 0;
+  forward.normalize();
+  right.crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+
+  let moveX = 0, moveZ = 0;
+  if (keys['KeyW'] || keys['ArrowUp'])    { moveZ += 1; }
+  if (keys['KeyS'] || keys['ArrowDown'])  { moveZ -= 1; }
+  if (keys['KeyA'] || keys['ArrowLeft'])  { moveX -= 1; }
+  if (keys['KeyD'] || keys['ArrowRight']) { moveX += 1; }
+
+  const isMoving = moveX !== 0 || moveZ !== 0;
+  const isSprinting = keys['ShiftLeft'] || keys['ShiftRight'];
+
+  // Acceleration & friction
+  const targetSpeed = isSprinting ? state.maxSpeed * state.sprintMult : state.maxSpeed;
+  const accel = state.onGround ? 45 : 18;
+
+  if (isMoving) {
+    const dir = new THREE.Vector3();
+    dir.addScaledVector(forward, moveZ);
+    dir.addScaledVector(right, moveX);
+    dir.normalize();
+
+    state.velocity.x += dir.x * accel * dt;
+    state.velocity.z += dir.z * accel * dt;
+
+    // Clamp horizontal speed
+    const hSpeed = Math.sqrt(state.velocity.x ** 2 + state.velocity.z ** 2);
+    if (hSpeed > targetSpeed) {
+      state.velocity.x = (state.velocity.x / hSpeed) * targetSpeed;
+      state.velocity.z = (state.velocity.z / hSpeed) * targetSpeed;
+    }
+  } else if (state.onGround) {
+    // Friction
+    state.velocity.x *= Math.pow(0.01, dt);
+    state.velocity.z *= Math.pow(0.01, dt);
+  }
+
+  // Jump
+  if ((keys['Space'] || keys['KeyW'] && !state.onGround) && state.jumpsLeft > 0) {
+    // simple edge detection for jump press
+  }
+  // Better jump handling with key press detection
+  // (we use a simple flag system)
+
+  // Gravity
+  if (!state.onGround) {
+    state.velocity.y -= state.gravity * dt;
+  }
+
+  // Apply velocity
+  player.position.x += state.velocity.x * dt;
+  player.position.y += state.velocity.y * dt;
+  player.position.z += state.velocity.z * dt;
+
+  // Ground check after move
+  checkGround();
+
+  // Fall death
+  if (player.position.y < -12) {
+    endRun();
+    return;
+  }
+
+  // Face movement direction
+  if (isMoving) {
+    const angle = Math.atan2(state.velocity.x, state.velocity.z);
+    player.rotation.y = angle;
+  }
+
+  // Animation
+  animatePlayer(dt, isMoving, isSprinting);
+
+  // Distance (forward progress)
+  state.distance = Math.max(0, Math.floor(player.position.z));
+  document.getElementById('distance').textContent = state.distance + ' m';
+
+  // Camera follow (third person, slightly behind)
+  const camOffset = new THREE.Vector3(0, 4.5, 9);
+  // rotate offset by player yaw for better feel? keep world for now + pointer look
+  camera.position.x = player.position.x;
+  camera.position.y = player.position.y + 3.8;
+  camera.position.z = player.position.z + 8;
+
+  // Soft look-at
+  // (PointerLock already controls rotation)
+}
+
+// Jump on space press (edge triggered)
+let spaceWasDown = false;
+function handleJump() {
+  const spaceDown = keys['Space'];
+  if (spaceDown && !spaceWasDown && state.jumpsLeft > 0) {
+    state.velocity.y = state.jumpForce;
+    state.jumpsLeft--;
+    state.onGround = false;
+  }
+  spaceWasDown = spaceDown;
+
+  // UI
+  const jumpsEl = document.getElementById('jumps');
+  if (state.jumpsLeft === 2) jumpsEl.textContent = 'DOUBLE READY';
+  else if (state.jumpsLeft === 1) jumpsEl.textContent = 'ONE LEFT';
+  else jumpsEl.textContent = 'NO JUMPS';
+}
+
+// ====================== UI & GAME FLOW ======================
+function updateUI(dt) {
+  if (!state.running || state.paused) return;
+
+  state.timeLeft -= dt;
+  const timeEl = document.getElementById('time');
+  timeEl.textContent = state.timeLeft.toFixed(1) + 's';
+  if (state.timeLeft < 8) timeEl.classList.add('time-critical');
+  else timeEl.classList.remove('time-critical');
+
+  if (state.timeLeft <= 0) {
+    endRun();
+  }
+}
+
+function startRun() {
+  state.running = true;
+  state.paused = false;
+  state.distance = 0;
+  state.timeLeft = 45;
+  state.jumpsLeft = 2;
+  state.velocity.set(0, 0, 0);
+  state.lastRoofId = -1;
+  state.roofsLanded = 0;
+
+  player.position.set(0, 3, 0);
+  generateWorld();
+
+  document.getElementById('start-screen').style.display = 'none';
+  document.getElementById('gameover-screen').style.display = 'none';
+  document.getElementById('pause-screen').style.display = 'none';
+  document.getElementById('best').textContent = 'BEST ' + state.best + ' m';
+
+  controls.lock();
+}
+
+function endRun() {
+  state.running = false;
+  controls.unlock();
+
+  if (state.distance > state.best) {
+    state.best = state.distance;
+    localStorage.setItem('rooftop_best', state.best);
+  }
+
+  document.getElementById('final-distance').textContent = 
+    `Distance: ${state.distance} m  ·  Best: ${state.best} m`;
+  document.getElementById('gameover-screen').style.display = 'block';
+}
+
+function restart() {
+  startRun();
+}
+
+function togglePause() {
+  if (!state.running) return;
+  state.paused = !state.paused;
+  document.getElementById('pause-screen').style.display = state.paused ? 'block' : 'none';
+  if (state.paused) controls.unlock();
+  else controls.lock();
+}
+
+// Buttons
+document.getElementById('start-btn').addEventListener('click', startRun);
+document.getElementById('restart-btn').addEventListener('click', restart);
+document.getElementById('resume-btn').addEventListener('click', () => {
+  state.paused = false;
+  document.getElementById('pause-screen').style.display = 'none';
+  controls.lock();
+});
+
+// ====================== MAIN LOOP ======================
+let lastTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  handleJump();
+  updatePlayer(dt);
+  updateUI(dt);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+// Resize
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Initial best display
+document.getElementById('best').textContent = 'BEST ' + state.best + ' m';
+</script>
+</body>
+</html>
