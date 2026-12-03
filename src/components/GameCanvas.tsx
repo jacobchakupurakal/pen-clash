@@ -24,12 +24,14 @@ import { AimPreview, PowerdriveAimPreview, renderScene } from '../engine/rendere
 import { CGManager } from '../sdk/CGManager';
 import { OnlineClient } from '../sdk/OnlineClient';
 import {
+  ArenaSpec,
   DeskPowerUp,
   FloatingCallout,
   GameState,
   HudSnapshot,
   MatchConfig,
   OnlineNetEvent,
+  OnlinePenNetState,
   OnlineStateSync,
   Particle,
   PenEntity,
@@ -37,6 +39,120 @@ import {
   PlayerProfile,
   PowerdriveEffect,
 } from '../types/game';
+
+interface NetFrameEntry {
+  seq: number;
+  serverTime: number;
+  recvTime: number;
+  sync: OnlineStateSync;
+}
+
+const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
+
+function wrapAngleDiff(from: number, to: number): number {
+  let diff = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return diff;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  return a + wrapAngleDiff(a, b) * t;
+}
+
+function applyNetPenState(
+  target: PenEntity,
+  net: OnlinePenNetState
+): void {
+  target.x = net.x;
+  target.y = net.y;
+  target.vx = net.vx;
+  target.vy = net.vy;
+  target.angle = net.angle;
+  target.omega = net.omega;
+  target.falling = net.falling;
+  target.fallProgress = net.fallProgress;
+  target.stamina = net.stamina;
+  target.specialCharge = net.specialCharge ?? 0;
+  target.overdriveTimer = net.overdriveTimer ?? 0;
+  target.powerBoostReady = net.powerBoostReady;
+  target.heavyTurns = net.heavyTurns;
+  target.bouncyTurns = net.bouncyTurns;
+  target.nearEdge = net.nearEdge;
+  target.inInk = net.inInk;
+  syncPenBuffStats(target);
+}
+
+function interpolatePenPair(
+  pens: [PenEntity, PenEntity],
+  a: OnlineStateSync,
+  b: OnlineStateSync,
+  alpha: number,
+  arena: ArenaSpec
+): void {
+  for (let i = 0; i < 2; i++) {
+    const netA = a.pens[i];
+    const netB = b.pens[i];
+    if (pens[i].spec.id !== netB.penId) {
+      pens[i] = createPenEntity(netB.player, getPenById(netB.penId), arena);
+    }
+    const p = pens[i];
+    if (netA.falling !== netB.falling) {
+      applyNetPenState(p, alpha >= 0.5 ? netB : netA);
+      continue;
+    }
+    p.x = lerp(netA.x, netB.x, alpha);
+    p.y = lerp(netA.y, netB.y, alpha);
+    p.vx = lerp(netA.vx, netB.vx, alpha);
+    p.vy = lerp(netA.vy, netB.vy, alpha);
+    p.angle = lerpAngle(netA.angle, netB.angle, alpha);
+    p.omega = lerp(netA.omega, netB.omega, alpha);
+    p.falling = netB.falling;
+    p.fallProgress = lerp(netA.fallProgress, netB.fallProgress, alpha);
+    p.stamina = lerp(netA.stamina, netB.stamina, alpha);
+    p.specialCharge = lerp(netA.specialCharge ?? 0, netB.specialCharge ?? 0, alpha);
+    p.overdriveTimer = lerp(netA.overdriveTimer ?? 0, netB.overdriveTimer ?? 0, alpha);
+    p.powerBoostReady = alpha >= 0.5 ? netB.powerBoostReady : netA.powerBoostReady;
+    p.heavyTurns = lerp(netA.heavyTurns, netB.heavyTurns, alpha);
+    p.bouncyTurns = lerp(netA.bouncyTurns, netB.bouncyTurns, alpha);
+    p.nearEdge = alpha >= 0.5 ? netB.nearEdge : netA.nearEdge;
+    p.inInk = alpha >= 0.5 ? netB.inInk : netA.inInk;
+    syncPenBuffStats(p);
+  }
+}
+
+function interpolatePowerdrives(
+  aList: PowerdriveEffect[],
+  bList: PowerdriveEffect[],
+  alpha: number
+): PowerdriveEffect[] {
+  if (aList.length === 0 && bList.length === 0) return [];
+  const aById = new Map<string, PowerdriveEffect>();
+  for (const item of aList) aById.set(item.id, item);
+
+  const out: PowerdriveEffect[] = [];
+  const seen = new Set<string>();
+  for (const bItem of bList) {
+    seen.add(bItem.id);
+    const aItem = aById.get(bItem.id);
+    if (aItem) {
+      out.push({
+        ...bItem,
+        x: lerp(aItem.x, bItem.x, alpha),
+        y: lerp(aItem.y, bItem.y, alpha),
+        radius: lerp(aItem.radius, bItem.radius, alpha),
+        life: lerp(aItem.life, bItem.life, alpha),
+      });
+    } else if (alpha >= 0.25) {
+      out.push(bItem);
+    }
+  }
+  if (alpha < 0.65) {
+    for (const aItem of aList) {
+      if (!seen.has(aItem.id)) out.push(aItem);
+    }
+  }
+  return out;
+}
 
 export interface GameCanvasHandle {
   resetMatch: (overrideConfig?: MatchConfig, overrideP2PenId?: string) => void;
@@ -123,6 +239,23 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
         2: { angle: Math.PI, charging: false, chargePhase: 0, power: 0.2 } as KeyAimState,
       },
       lastHudPush: 0,
+      lastHudSignature: '',
+      netFrames: [] as NetFrameEntry[],
+      netLastSeq: 0,
+      netLastPhase: 'WAITING' as OnlineStateSync['phase'],
+      netLastRound: 0,
+      netClockOffset: 0,
+      netHasClock: false,
+      netJitterMs: 12,
+      netPrevRecvTime: 0,
+      netPrevServerTime: 0,
+      localPred: null as {
+        seq: number;
+        pens: [PenEntity, PenEntity];
+        createdAt: number;
+      } | null,
+      predError: { x: 0, y: 0, angle: 0 },
+      optimisticFlickSeq: 0,
     });
 
     const propsRef = useRef({
@@ -172,10 +305,18 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       }
     };
 
-    const pushHudNow = (overrideConfig?: MatchConfig) => {
+    const pushHudNow = (overrideConfig?: MatchConfig, force = false) => {
       const sim = simRef.current;
       if (!sim.pens) return;
       const cfg = overrideConfig ?? propsRef.current.config;
+      const p1Stam = Math.round(sim.pens[0].stamina);
+      const p2Stam = Math.round(sim.pens[1].stamina);
+      const p1Spec = Math.round(sim.pens[0].specialCharge);
+      const p2Spec = Math.round(sim.pens[1].specialCharge);
+      const sig = `${sim.p1Score}|${sim.p2Score}|${sim.currentRound}|${cfg.roundsToWin}|${sim.activeTurn}|${sim.turnNumber}|${sim.awaitingSettle}|${sim.aiPending}|${p1Stam}|${p2Stam}|${p1Spec}|${p2Spec}|${sim.pens[0].powerBoostReady}|${sim.pens[1].powerBoostReady}|${sim.pens[0].heavyTurns > 0}|${sim.pens[1].heavyTurns > 0}|${sim.pens[0].bouncyTurns > 0}|${sim.pens[1].bouncyTurns > 0}|${sim.pens[0].nearEdge}|${sim.pens[1].nearEdge}|${sim.lastRoundWinner}|${sim.reviveUsedThisMatch}`;
+      if (!force && sig === sim.lastHudSignature) return;
+      sim.lastHudSignature = sig;
+
       propsRef.current.onHudUpdate({
         p1Score: sim.p1Score,
         p2Score: sim.p2Score,
@@ -249,9 +390,18 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       sim.fallSoundPlayed.clear();
       sim.drags.clear();
       sim.rightAim = null;
+      sim.netFrames = [];
+      sim.netLastSeq = 0;
+      sim.netHasClock = false;
+      sim.netPrevRecvTime = 0;
+      sim.netPrevServerTime = 0;
+      sim.localPred = null;
+      sim.predError = { x: 0, y: 0, angle: 0 };
+      sim.optimisticFlickSeq = 0;
+      sim.lastHudSignature = '';
       sim.keyAim[1] = { angle: 0, charging: false, chargePhase: 0, power: 0.25 };
       sim.keyAim[2] = { angle: Math.PI, charging: false, chargePhase: 0, power: 0.25 };
-      pushHudNow(cfg);
+      pushHudNow(cfg, true);
     };
 
     useImperativeHandle(ref, () => ({
@@ -333,6 +483,29 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
       applyOnlineSync: (sync: OnlineStateSync, events: OnlineNetEvent[]) => {
         const sim = simRef.current;
         const arena = getArenaById(propsRef.current.config.arenaId);
+        const myId = propsRef.current.onlineMyPlayer;
+
+        const isResetTransition =
+          sync.currentRound !== sim.netLastRound ||
+          (sync.phase === 'PLAYING' && sim.netLastPhase !== 'PLAYING') ||
+          sync.seq < sim.netLastSeq;
+
+        if (!isResetTransition && sync.seq > 0 && sync.seq <= sim.netLastSeq) {
+          return;
+        }
+
+        if (isResetTransition) {
+          sim.netFrames = [];
+          sim.localPred = null;
+          sim.predError = { x: 0, y: 0, angle: 0 };
+          sim.netPrevRecvTime = 0;
+          sim.netPrevServerTime = 0;
+          sim.optimisticFlickSeq = 0;
+        }
+
+        sim.netLastSeq = sync.seq;
+        sim.netLastRound = sync.currentRound;
+        sim.netLastPhase = sync.phase;
 
         if (!sim.pens) {
           sim.pens = [
@@ -341,34 +514,58 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           ];
         }
 
-        for (let i = 0; i < 2; i++) {
-          const net = sync.pens[i];
-          const local = sim.pens[i];
-          if (local.spec.id !== net.penId) {
-            sim.pens[i] = createPenEntity(net.player, getPenById(net.penId), arena);
-          }
-          const target = sim.pens[i];
-          target.x = net.x;
-          target.y = net.y;
-          target.vx = net.vx;
-          target.vy = net.vy;
-          target.angle = net.angle;
-          target.omega = net.omega;
-          target.falling = net.falling;
-          target.fallProgress = net.fallProgress;
-          target.stamina = net.stamina;
-          target.specialCharge = net.specialCharge ?? 0;
-          target.overdriveTimer = net.overdriveTimer ?? 0;
-          target.powerBoostReady = net.powerBoostReady;
-          target.heavyTurns = net.heavyTurns;
-          target.bouncyTurns = net.bouncyTurns;
-          target.nearEdge = net.nearEdge;
-          target.inInk = net.inInk;
-          syncPenBuffStats(target);
+        const recvTime = performance.now();
+        const serverTime = sync.serverTime || recvTime;
+
+        if (sim.netPrevRecvTime > 0) {
+          const expectedDelta = Math.max(0, serverTime - sim.netPrevServerTime);
+          const actualDelta = Math.max(0, recvTime - sim.netPrevRecvTime);
+          const jitterSample = Math.min(90, Math.abs(actualDelta - expectedDelta));
+          sim.netJitterMs = sim.netJitterMs * 0.85 + jitterSample * 0.15;
+        }
+        sim.netPrevRecvTime = recvTime;
+        sim.netPrevServerTime = serverTime;
+
+        const sampleOffset = serverTime - recvTime;
+        if (!sim.netHasClock || Math.abs(sampleOffset - sim.netClockOffset) > 180) {
+          sim.netClockOffset = sampleOffset;
+          sim.netHasClock = true;
+        } else {
+          // Track upper envelope of (serverTime - recvTime) so latency spikes never pull renderTime backward
+          const alpha = sampleOffset > sim.netClockOffset ? 0.28 : 0.06;
+          sim.netClockOffset = sim.netClockOffset * (1 - alpha) + sampleOffset * alpha;
         }
 
+        sim.netFrames.push({
+          seq: sync.seq,
+          serverTime,
+          recvTime,
+          sync,
+        });
+        if (sim.netFrames.length > 24) {
+          sim.netFrames.shift();
+        }
+
+        if (sim.netFrames.length === 1 || isResetTransition) {
+          for (let i = 0; i < 2; i++) {
+            const net = sync.pens[i];
+            if (sim.pens[i].spec.id !== net.penId) {
+              sim.pens[i] = createPenEntity(net.player, getPenById(net.penId), arena);
+            }
+            applyNetPenState(sim.pens[i], net);
+          }
+          sim.powerdrives = sync.powerdrives ?? [];
+        }
+
+        const discreteChanged =
+          sim.p1Score !== sync.p1Score ||
+          sim.p2Score !== sync.p2Score ||
+          sim.currentRound !== sync.currentRound ||
+          sim.activeTurn !== sync.activeTurn ||
+          sim.awaitingSettle !== sync.awaitingSettle ||
+          sim.roundConcluded !== (sync.phase !== 'PLAYING');
+
         sim.powerUps = sync.powerUps;
-        sim.powerdrives = sync.powerdrives ?? [];
         sim.p1Score = sync.p1Score;
         sim.p2Score = sync.p2Score;
         sim.currentRound = sync.currentRound;
@@ -381,6 +578,10 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
 
         for (const ev of events) {
           if (ev.kind === 'flick') {
+            if (ev.player === myId && sim.optimisticFlickSeq > 0) {
+              sim.optimisticFlickSeq -= 1;
+              continue;
+            }
             SoundEngine.playFlick(ev.speed ?? 0.6, ev.mass ?? 1);
             spawnSparks(ev.x, ev.y, ev.boosted ? 10 : 6, ['#E2E8F0', '#CBD5E1'], 'dust', 0.55);
           } else if (ev.kind === 'special_launch') {
@@ -408,7 +609,6 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
             });
           } else if (ev.kind === 'special_slam') {
             SoundEngine.playSpecialSlam();
-            sim.hitStop = 0.065;
             sim.shakeMag = 16;
             spawnSparks(ev.x, ev.y, 20, ['#F59E0B', '#FB7185', '#FEF3C7'], 'star', 1.45);
             sim.callouts.push({
@@ -479,7 +679,9 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
           }
         }
 
-        pushHudNow();
+        if (discreteChanged || events.length > 0) {
+          pushHudNow();
+        }
       },
     }));
 
@@ -568,13 +770,37 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
 
       if (cfg.mode === 'ONLINE') {
         if (player !== myOnlineId) return;
-        if (cfg.pacing === 'TURN_BASED' && (sim.awaitingSettle || sim.activeTurn !== player)) {
+        if (cfg.pacing === 'TURN_BASED' && (sim.awaitingSettle || sim.activeTurn !== player || sim.localPred)) {
           return;
         }
         if (cfg.pacing === 'SIMULTANEOUS' && pen.stamina < FLICK_STAMINA_COST) {
           return;
         }
-        OnlineClient.sendFlick(dirX, dirY, power01, grabOffset);
+
+        // Instant local audio/spark feedback + optimistic motion prediction until server ack catches up
+        const boosted = pen.powerBoostReady;
+        SoundEngine.playFlick(power01, pen.mass);
+        spawnSparks(
+          pen.x - dirX * 14,
+          pen.y - dirY * 14,
+          boosted ? 12 : 6,
+          boosted ? ['#F59E0B', '#FDE68A', '#FAF6EE'] : ['#E2E8F0', '#CBD5E1'],
+          'dust',
+          0.55
+        );
+        const sentSeq = OnlineClient.sendFlick(dirX, dirY, power01, grabOffset);
+        sim.optimisticFlickSeq += 1;
+
+        const predPens: [PenEntity, PenEntity] = [{ ...sim.pens[0] }, { ...sim.pens[1] }];
+        applyFlickImpulse(predPens[player - 1], dirX, dirY, power01, grabOffset);
+        if (cfg.pacing === 'SIMULTANEOUS') {
+          predPens[player - 1].stamina = Math.max(0, predPens[player - 1].stamina - FLICK_STAMINA_COST);
+        }
+        sim.localPred = {
+          seq: sentSeq,
+          pens: predPens,
+          createdAt: performance.now(),
+        };
         return;
       }
 
@@ -957,9 +1183,115 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
               }
             }
 
-            // In ONLINE mode, server is authoritative; smoothly step local dead-reckoning between 30Hz sync frames
+            // In ONLINE mode, smoothly interpolate buffered 60Hz snapshots + optimistic local flick prediction
             if (cfg.mode === 'ONLINE') {
-              stepPhysics(sim.pens, arena, rawDt);
+              const frames = sim.netFrames;
+              if (frames.length > 0 && sim.netHasClock) {
+                const interpDelay = Math.max(28, Math.min(92, 26 + sim.netJitterMs * 1.5));
+                const renderServerTime = now + sim.netClockOffset - interpDelay;
+
+                let renderedAckSeq = 0;
+
+                if (renderServerTime <= frames[0].serverTime) {
+                  const f0 = frames[0].sync;
+                  applyNetPenState(sim.pens[0], f0.pens[0]);
+                  applyNetPenState(sim.pens[1], f0.pens[1]);
+                  sim.powerdrives = f0.powerdrives ?? [];
+                  renderedAckSeq = myId === 1 ? f0.p1AckSeq : f0.p2AckSeq;
+                } else if (renderServerTime >= frames[frames.length - 1].serverTime) {
+                  const latest = frames[frames.length - 1];
+                  const extraSec = Math.min(0.085, Math.max(0, (renderServerTime - latest.serverTime) / 1000));
+                  for (let i = 0; i < 2; i++) {
+                    const net = latest.sync.pens[i];
+                    if (sim.pens[i].spec.id !== net.penId) {
+                      sim.pens[i] = createPenEntity(net.player, getPenById(net.penId), arena);
+                    }
+                    applyNetPenState(sim.pens[i], net);
+                    if (!sim.pens[i].falling && extraSec > 0) {
+                      sim.pens[i].x += sim.pens[i].vx * extraSec * 0.9;
+                      sim.pens[i].y += sim.pens[i].vy * extraSec * 0.9;
+                      sim.pens[i].angle += sim.pens[i].omega * extraSec * 0.9;
+                    }
+                  }
+                  sim.powerdrives = latest.sync.powerdrives ?? [];
+                  renderedAckSeq = myId === 1 ? latest.sync.p1AckSeq : latest.sync.p2AckSeq;
+                } else {
+                  let idx = frames.length - 2;
+                  for (let i = 0; i < frames.length - 1; i++) {
+                    if (frames[i + 1].serverTime >= renderServerTime) {
+                      idx = i;
+                      break;
+                    }
+                  }
+                  const fA = frames[idx];
+                  const fB = frames[idx + 1];
+                  const span = Math.max(1, fB.serverTime - fA.serverTime);
+                  const alpha = Math.max(0, Math.min(1, (renderServerTime - fA.serverTime) / span));
+                  interpolatePenPair(sim.pens, fA.sync, fB.sync, alpha, arena);
+                  sim.powerdrives = interpolatePowerdrives(
+                    fA.sync.powerdrives ?? [],
+                    fB.sync.powerdrives ?? [],
+                    alpha
+                  );
+                  renderedAckSeq =
+                    alpha >= 0.5
+                      ? myId === 1
+                        ? fB.sync.p1AckSeq
+                        : fB.sync.p2AckSeq
+                      : myId === 1
+                      ? fA.sync.p1AckSeq
+                      : fA.sync.p2AckSeq;
+                }
+
+                // Step optimistic local prediction for my pen until rendered snapshot includes the acked flick
+                if (sim.localPred) {
+                  const pred = sim.localPred;
+                  if (renderedAckSeq >= pred.seq || now - pred.createdAt > 550) {
+                    const predMine = pred.pens[myId - 1];
+                    const authMine = sim.pens[myId - 1];
+                    sim.predError = {
+                      x: predMine.x - authMine.x,
+                      y: predMine.y - authMine.y,
+                      angle: wrapAngleDiff(authMine.angle, predMine.angle),
+                    };
+                    sim.localPred = null;
+                  } else {
+                    const subSteps = 2;
+                    const subDt = rawDt / subSteps;
+                    for (let s = 0; s < subSteps; s++) {
+                      stepPhysics(pred.pens, arena, subDt);
+                    }
+                    const predMine = pred.pens[myId - 1];
+                    const targetMine = sim.pens[myId - 1];
+                    targetMine.x = predMine.x;
+                    targetMine.y = predMine.y;
+                    targetMine.vx = predMine.vx;
+                    targetMine.vy = predMine.vy;
+                    targetMine.angle = predMine.angle;
+                    targetMine.omega = predMine.omega;
+                  }
+                }
+
+                // Smoothly decay any tiny residual handoff error over ~110ms
+                if (
+                  Math.abs(sim.predError.x) > 0.25 ||
+                  Math.abs(sim.predError.y) > 0.25 ||
+                  Math.abs(sim.predError.angle) > 0.004
+                ) {
+                  const targetMine = sim.pens[myId - 1];
+                  targetMine.x += sim.predError.x;
+                  targetMine.y += sim.predError.y;
+                  targetMine.angle += sim.predError.angle;
+                  const decay = Math.exp(-rawDt * 22);
+                  sim.predError.x *= decay;
+                  sim.predError.y *= decay;
+                  sim.predError.angle *= decay;
+                } else {
+                  sim.predError.x = 0;
+                  sim.predError.y = 0;
+                  sim.predError.angle = 0;
+                }
+              }
             } else {
               if (cfg.pacing === 'SIMULTANEOUS' && !sim.roundConcluded) {
                 const cpuSpec =
@@ -1373,7 +1705,7 @@ export const GameCanvas = React.forwardRef<GameCanvasHandle, GameCanvasProps>(
             powerdriveAim
           );
 
-          if (gs === 'PLAYING' && now - sim.lastHudPush > 90) {
+          if (gs === 'PLAYING' && now - sim.lastHudPush > 120) {
             sim.lastHudPush = now;
             pushHudNow();
           }

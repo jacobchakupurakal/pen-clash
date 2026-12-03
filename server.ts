@@ -1,6 +1,7 @@
 import express from 'express';
 import http from 'http';
 import path from 'path';
+import { performance } from 'perf_hooks';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getArenaById, getPenById } from './src/data/catalog';
@@ -62,6 +63,9 @@ interface OnlineRoom {
   fallReported: Set<PlayerId>;
   powerUpRespawnTimer: number;
   syncAccumulator: number;
+  seq: number;
+  p1AckSeq: number;
+  p2AckSeq: number;
   pendingEvents: OnlineNetEvent[];
 }
 
@@ -85,24 +89,27 @@ function sendJson(ws: WebSocket | undefined | null, payload: unknown): void {
   ws.send(JSON.stringify(payload));
 }
 
+const r2 = (v: number): number => Math.round(v * 100) / 100;
+const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+
 function serializePen(pen: PenEntity): OnlinePenNetState {
   return {
     player: pen.player,
     penId: pen.spec.id,
-    x: pen.x,
-    y: pen.y,
-    vx: pen.vx,
-    vy: pen.vy,
-    angle: pen.angle,
-    omega: pen.omega,
+    x: r2(pen.x),
+    y: r2(pen.y),
+    vx: r2(pen.vx),
+    vy: r2(pen.vy),
+    angle: r3(pen.angle),
+    omega: r3(pen.omega),
     falling: pen.falling,
-    fallProgress: pen.fallProgress,
-    stamina: pen.stamina,
-    specialCharge: pen.specialCharge,
-    overdriveTimer: pen.overdriveTimer,
+    fallProgress: r3(pen.fallProgress),
+    stamina: r2(pen.stamina),
+    specialCharge: r2(pen.specialCharge),
+    overdriveTimer: r2(pen.overdriveTimer),
     powerBoostReady: pen.powerBoostReady,
-    heavyTurns: pen.heavyTurns,
-    bouncyTurns: pen.bouncyTurns,
+    heavyTurns: r2(pen.heavyTurns),
+    bouncyTurns: r2(pen.bouncyTurns),
     nearEdge: pen.nearEdge,
     inInk: pen.inInk,
   };
@@ -131,10 +138,23 @@ function broadcastRoomInfo(room: OnlineRoom): void {
 }
 
 function broadcastStateSync(room: OnlineRoom): void {
+  room.seq += 1;
   const sync: OnlineStateSync = {
+    seq: room.seq,
+    serverTime: Math.round(performance.now()),
+    p1AckSeq: room.p1AckSeq,
+    p2AckSeq: room.p2AckSeq,
     pens: [serializePen(room.pens[0]), serializePen(room.pens[1])],
     powerUps: room.powerUps,
-    powerdrives: room.powerdrives,
+    powerdrives: room.powerdrives.map((pd) => ({
+      ...pd,
+      x: r2(pd.x),
+      y: r2(pd.y),
+      vx: r2(pd.vx),
+      vy: r2(pd.vy),
+      radius: r2(pd.radius),
+      life: r3(pd.life),
+    })),
     p1Score: room.p1Score,
     p2Score: room.p2Score,
     currentRound: room.currentRound,
@@ -148,9 +168,13 @@ function broadcastStateSync(room: OnlineRoom): void {
   };
 
   const events = room.pendingEvents.splice(0, room.pendingEvents.length);
-  const msg = { type: 'state:sync', sync, events };
-  sendJson(room.host?.ws, msg);
-  sendJson(room.guest?.ws, msg);
+  const raw = JSON.stringify({ type: 'state:sync', sync, events });
+  if (room.host?.ws.readyState === WebSocket.OPEN) {
+    room.host.ws.send(raw);
+  }
+  if (room.guest?.ws.readyState === WebSocket.OPEN) {
+    room.guest.ws.send(raw);
+  }
 }
 
 function setupRoomRound(room: OnlineRoom, starter: PlayerId): void {
@@ -201,181 +225,212 @@ function removeMemberFromRoom(ws: WebSocket): void {
   broadcastRoomInfo(room);
 }
 
-// 60 Hz Authoritative Simulation Loop for all active Online Rooms
+// 60 Hz Authoritative Simulation Loop with real-time delta accumulator
 const TICK_MS = 1000 / 60;
 const DT = 1 / 60;
+let lastLoopTime = performance.now();
+let simAccumulator = 0;
 
-setInterval(() => {
-  for (const room of rooms.values()) {
-    if (room.phase !== 'PLAYING') continue;
+function stepActiveRoom(room: OnlineRoom): void {
+  if (room.phase !== 'PLAYING') return;
 
-    const arena = getArenaById(room.arenaId);
+  const arena = getArenaById(room.arenaId);
 
-    if (room.pacing === 'SIMULTANEOUS') {
-      room.pens[0].stamina = Math.min(100, room.pens[0].stamina + STAMINA_REGEN_PER_SEC * DT);
-      room.pens[1].stamina = Math.min(100, room.pens[1].stamina + STAMINA_REGEN_PER_SEC * DT);
-
-      for (const pen of room.pens) {
-        if (pen.heavyTurns > 0) pen.heavyTurns = Math.max(0, pen.heavyTurns - DT * 0.28);
-        if (pen.bouncyTurns > 0) pen.bouncyTurns = Math.max(0, pen.bouncyTurns - DT * 0.28);
-      }
-
-      if (room.powerUps.length < 2) {
-        room.powerUpRespawnTimer += DT;
-        if (room.powerUpRespawnTimer >= 5.5) {
-          room.powerUpRespawnTimer = 0;
-          room.powerUps = spawnDeskPowerUps(arena, room.powerUps, room.pens, 2);
-        }
-      }
-    }
-
-    const subSteps = 2;
-    const subDt = DT / subSteps;
-    for (let s = 0; s < subSteps; s++) {
-      const events = stepPhysics(room.pens, arena, subDt);
-      for (const ev of events) {
-        if (ev.type === 'pen_clash') {
-          if (ev.overdriveHit) {
-            room.pendingEvents.push({
-              kind: 'special_slam',
-              x: ev.x,
-              y: ev.y,
-              speed: ev.speed,
-              player: ev.aggressor,
-            });
-          } else {
-            room.pendingEvents.push({
-              kind: 'pen_clash',
-              x: ev.x,
-              y: ev.y,
-              speed: ev.speed,
-              matA: ev.matA,
-              matB: ev.matB,
-            });
-          }
-        } else if (ev.type === 'obstacle') {
-          room.pendingEvents.push({
-            kind: 'obstacle',
-            x: ev.x,
-            y: ev.y,
-            speed: ev.speed,
-            obstacleKind: ev.obstacleKind,
-          });
-        } else if (ev.type === 'ink_enter') {
-          room.pendingEvents.push({
-            kind: 'ink_enter',
-            x: ev.x,
-            y: ev.y,
-            speed: ev.speed,
-          });
-        }
-      }
-
-      if (room.powerUps.length > 0) {
-        const pickupRes = checkPowerUpPickups(room.pens, room.powerUps);
-        if (pickupRes.collected.length > 0) {
-          room.powerUps = pickupRes.remaining;
-          for (const item of pickupRes.collected) {
-            const pen = room.pens[item.player - 1];
-            if (item.powerUp.kind === 'power') {
-              pen.vx *= 1.24;
-              pen.vy *= 1.24;
-              pen.powerBoostReady = true;
-            } else if (item.powerUp.kind === 'heavy') {
-              pen.heavyTurns = 2;
-              syncPenBuffStats(pen);
-            } else {
-              pen.bouncyTurns = 2;
-              syncPenBuffStats(pen);
-            }
-            room.pendingEvents.push({
-              kind: 'powerup',
-              x: item.powerUp.x,
-              y: item.powerUp.y,
-              player: item.player,
-              powerUpKind: item.powerUp.kind,
-            });
-          }
-        }
-      }
-
-      if (room.powerdrives.length > 0) {
-        const pdRes = stepPowerdrives(room.powerdrives, room.pens, arena, subDt);
-        room.powerdrives = pdRes.remaining;
-        for (const hit of pdRes.hits) {
-          room.pendingEvents.push({
-            kind: 'special_slam',
-            x: hit.x,
-            y: hit.y,
-            player: hit.owner,
-            powerdriveKind: hit.kind,
-          });
-        }
-      }
-    }
+  if (room.pacing === 'SIMULTANEOUS') {
+    room.pens[0].stamina = Math.min(100, room.pens[0].stamina + STAMINA_REGEN_PER_SEC * DT);
+    room.pens[1].stamina = Math.min(100, room.pens[1].stamina + STAMINA_REGEN_PER_SEC * DT);
 
     for (const pen of room.pens) {
-      if (pen.falling && !room.fallReported.has(pen.player)) {
-        room.fallReported.add(pen.player);
+      if (pen.heavyTurns > 0) pen.heavyTurns = Math.max(0, pen.heavyTurns - DT * 0.28);
+      if (pen.bouncyTurns > 0) pen.bouncyTurns = Math.max(0, pen.bouncyTurns - DT * 0.28);
+    }
+
+    if (room.powerUps.length < 2) {
+      room.powerUpRespawnTimer += DT;
+      if (room.powerUpRespawnTimer >= 5.5) {
+        room.powerUpRespawnTimer = 0;
+        room.powerUps = spawnDeskPowerUps(arena, room.powerUps, room.pens, 2);
+      }
+    }
+  }
+
+  const subSteps = 2;
+  const subDt = DT / subSteps;
+  for (let s = 0; s < subSteps; s++) {
+    const events = stepPhysics(room.pens, arena, subDt);
+    for (const ev of events) {
+      if (ev.type === 'pen_clash') {
+        if (ev.overdriveHit) {
+          room.pendingEvents.push({
+            kind: 'special_slam',
+            x: ev.x,
+            y: ev.y,
+            speed: ev.speed,
+            player: ev.aggressor,
+          });
+        } else {
+          room.pendingEvents.push({
+            kind: 'pen_clash',
+            x: ev.x,
+            y: ev.y,
+            speed: ev.speed,
+            matA: ev.matA,
+            matB: ev.matB,
+          });
+        }
+      } else if (ev.type === 'obstacle') {
         room.pendingEvents.push({
-          kind: 'fall',
-          x: pen.x,
-          y: pen.y,
-          player: pen.player,
+          kind: 'obstacle',
+          x: ev.x,
+          y: ev.y,
+          speed: ev.speed,
+          obstacleKind: ev.obstacleKind,
+        });
+      } else if (ev.type === 'ink_enter') {
+        room.pendingEvents.push({
+          kind: 'ink_enter',
+          x: ev.x,
+          y: ev.y,
+          speed: ev.speed,
         });
       }
     }
 
-    const p1Down = room.pens[0].falling && room.pens[0].fallProgress >= 0.85;
-    const p2Down = room.pens[1].falling && room.pens[1].fallProgress >= 0.85;
-    if (p1Down || p2Down) {
-      const winner: PlayerId = p1Down && !p2Down ? 2 : p2Down && !p1Down ? 1 : room.activeTurn;
-      if (winner === 1) room.p1Score += 1;
-      else room.p2Score += 1;
-      room.lastRoundWinner = winner;
-      const loserLabel = winner === 1 ? 'Player 2' : 'Player 1';
-      room.lastKnockoutReason = `${loserLabel} tumbled off the ${arena.name}!`;
-
-      const isMatchOver =
-        room.p1Score >= room.roundsToWin || room.p2Score >= room.roundsToWin;
-      room.phase = isMatchOver ? 'GAME_OVER' : 'ROUND_SUMMARY';
-      broadcastRoomInfo(room);
-      broadcastStateSync(room);
-      continue;
-    }
-
-    if (room.pacing === 'TURN_BASED') {
-      const moving = isPenMoving(room.pens[0]) || isPenMoving(room.pens[1]);
-      if (room.awaitingSettle && !moving) {
-        const finished = room.pens[room.activeTurn - 1];
-        if (finished.heavyTurns > 0) finished.heavyTurns = Math.max(0, finished.heavyTurns - 1);
-        if (finished.bouncyTurns > 0) finished.bouncyTurns = Math.max(0, finished.bouncyTurns - 1);
-        syncPenBuffStats(finished);
-
-        room.awaitingSettle = false;
-        room.activeTurn = room.activeTurn === 1 ? 2 : 1;
-        room.turnNumber += 1;
-        if (room.turnNumber % 2 === 1 && room.powerUps.length < 2) {
-          room.powerUps = spawnDeskPowerUps(arena, room.powerUps, room.pens, 2);
+    if (room.powerUps.length > 0) {
+      const pickupRes = checkPowerUpPickups(room.pens, room.powerUps);
+      if (pickupRes.collected.length > 0) {
+        room.powerUps = pickupRes.remaining;
+        for (const item of pickupRes.collected) {
+          const pen = room.pens[item.player - 1];
+          if (item.powerUp.kind === 'power') {
+            pen.vx *= 1.24;
+            pen.vy *= 1.24;
+            pen.powerBoostReady = true;
+          } else if (item.powerUp.kind === 'heavy') {
+            pen.heavyTurns = 2;
+            syncPenBuffStats(pen);
+          } else {
+            pen.bouncyTurns = 2;
+            syncPenBuffStats(pen);
+          }
+          room.pendingEvents.push({
+            kind: 'powerup',
+            x: item.powerUp.x,
+            y: item.powerUp.y,
+            player: item.player,
+            powerUpKind: item.powerUp.kind,
+          });
         }
       }
     }
 
-    // Broadcast at ~30Hz (or immediately when events happened)
-    room.syncAccumulator += DT;
-    if (room.syncAccumulator >= 1 / 30 || room.pendingEvents.length > 0) {
-      room.syncAccumulator = 0;
-      broadcastStateSync(room);
+    if (room.powerdrives.length > 0) {
+      const pdRes = stepPowerdrives(room.powerdrives, room.pens, arena, subDt);
+      room.powerdrives = pdRes.remaining;
+      for (const hit of pdRes.hits) {
+        room.pendingEvents.push({
+          kind: 'special_slam',
+          x: hit.x,
+          y: hit.y,
+          player: hit.owner,
+          powerdriveKind: hit.kind,
+        });
+      }
     }
+  }
+
+  for (const pen of room.pens) {
+    if (pen.falling && !room.fallReported.has(pen.player)) {
+      room.fallReported.add(pen.player);
+      room.pendingEvents.push({
+        kind: 'fall',
+        x: pen.x,
+        y: pen.y,
+        player: pen.player,
+      });
+    }
+  }
+
+  const p1Down = room.pens[0].falling && room.pens[0].fallProgress >= 0.85;
+  const p2Down = room.pens[1].falling && room.pens[1].fallProgress >= 0.85;
+  if (p1Down || p2Down) {
+    const winner: PlayerId = p1Down && !p2Down ? 2 : p2Down && !p1Down ? 1 : room.activeTurn;
+    if (winner === 1) room.p1Score += 1;
+    else room.p2Score += 1;
+    room.lastRoundWinner = winner;
+    const loserLabel = winner === 1 ? 'Player 2' : 'Player 1';
+    room.lastKnockoutReason = `${loserLabel} tumbled off the ${arena.name}!`;
+
+    const isMatchOver =
+      room.p1Score >= room.roundsToWin || room.p2Score >= room.roundsToWin;
+    room.phase = isMatchOver ? 'GAME_OVER' : 'ROUND_SUMMARY';
+    broadcastRoomInfo(room);
+    broadcastStateSync(room);
+    return;
+  }
+
+  if (room.pacing === 'TURN_BASED') {
+    const moving = isPenMoving(room.pens[0]) || isPenMoving(room.pens[1]);
+    if (room.awaitingSettle && !moving && room.powerdrives.length === 0) {
+      const finished = room.pens[room.activeTurn - 1];
+      if (finished.heavyTurns > 0) finished.heavyTurns = Math.max(0, finished.heavyTurns - 1);
+      if (finished.bouncyTurns > 0) finished.bouncyTurns = Math.max(0, finished.bouncyTurns - 1);
+      syncPenBuffStats(finished);
+
+      room.awaitingSettle = false;
+      room.activeTurn = room.activeTurn === 1 ? 2 : 1;
+      room.turnNumber += 1;
+      if (room.turnNumber % 2 === 1 && room.powerUps.length < 2) {
+        room.powerUps = spawnDeskPowerUps(arena, room.powerUps, room.pens, 2);
+      }
+      room.syncAccumulator = 1; // push turn transition immediately
+    }
+  }
+
+  const hasMotion =
+    isPenMoving(room.pens[0]) ||
+    isPenMoving(room.pens[1]) ||
+    room.pens[0].falling ||
+    room.pens[1].falling ||
+    room.powerdrives.length > 0 ||
+    (room.pacing === 'SIMULTANEOUS' &&
+      (room.pens[0].stamina < 100 || room.pens[1].stamina < 100));
+
+  const syncInterval = hasMotion ? 1 / 60 : 0.1;
+  room.syncAccumulator += DT;
+  if (room.syncAccumulator >= syncInterval || room.pendingEvents.length > 0) {
+    room.syncAccumulator = 0;
+    broadcastStateSync(room);
+  }
+}
+
+setInterval(() => {
+  const now = performance.now();
+  const elapsed = Math.min(0.065, Math.max(0, (now - lastLoopTime) / 1000));
+  lastLoopTime = now;
+  simAccumulator += elapsed;
+
+  let steps = 0;
+  while (simAccumulator >= DT && steps < 4) {
+    for (const room of rooms.values()) {
+      stepActiveRoom(room);
+    }
+    simAccumulator -= DT;
+    steps++;
   }
 }, TICK_MS);
 
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    perMessageDeflate: false,
+  });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    req.socket.setNoDelay(true);
     ws.on('message', (raw) => {
       let msg: Record<string, unknown>;
       try {
@@ -385,6 +440,15 @@ async function startServer() {
       }
 
       const type = String(msg.type || '');
+
+      if (type === 'net:ping') {
+        sendJson(ws, {
+          type: 'net:pong',
+          clientTs: Number(msg.clientTs) || 0,
+          serverTs: Math.round(performance.now()),
+        });
+        return;
+      }
 
       if (type === 'room:create') {
         removeMemberFromRoom(ws);
@@ -424,6 +488,9 @@ async function startServer() {
           fallReported: new Set(),
           powerUpRespawnTimer: 0,
           syncAccumulator: 0,
+          seq: 0,
+          p1AckSeq: 0,
+          p2AckSeq: 0,
           pendingEvents: [],
         };
 
@@ -536,6 +603,12 @@ async function startServer() {
               }
             : undefined;
 
+        const clientSeq = Number(msg.clientSeq) || 0;
+        if (clientSeq > 0) {
+          if (meta.player === 1) room.p1AckSeq = Math.max(room.p1AckSeq, clientSeq);
+          else room.p2AckSeq = Math.max(room.p2AckSeq, clientSeq);
+        }
+
         const boosted = pen.powerBoostReady;
         applyFlickImpulse(pen, dirX, dirY, power, grabOffset);
         room.pendingEvents.push({
@@ -547,6 +620,7 @@ async function startServer() {
           boosted,
           mass: pen.mass,
         });
+        room.syncAccumulator = 0;
         broadcastStateSync(room);
         return;
       }
@@ -558,6 +632,12 @@ async function startServer() {
         if (room.pacing === 'TURN_BASED') {
           if (room.awaitingSettle || room.activeTurn !== meta.player) return;
           room.awaitingSettle = true;
+        }
+
+        const clientSeq = Number(msg.clientSeq) || 0;
+        if (clientSeq > 0) {
+          if (meta.player === 1) room.p1AckSeq = Math.max(room.p1AckSeq, clientSeq);
+          else room.p2AckSeq = Math.max(room.p2AckSeq, clientSeq);
         }
 
         const arena = getArenaById(room.arenaId);
@@ -572,6 +652,7 @@ async function startServer() {
           player: meta.player,
           powerdriveKind: eff.kind,
         });
+        room.syncAccumulator = 0;
         broadcastStateSync(room);
         return;
       }

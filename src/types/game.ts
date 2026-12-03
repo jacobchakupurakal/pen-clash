@@ -300,6 +300,10 @@ export interface OnlineRoomInfo {
 }
 
 export interface OnlineStateSync {
+  seq: number;
+  serverTime: number;
+  p1AckSeq: number;
+  p2AckSeq: number;
   pens: [OnlinePenNetState, OnlinePenNetState];
   powerUps: DeskPowerUp[];
   powerdrives: PowerdriveEffect[];

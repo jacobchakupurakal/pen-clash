@@ -26,7 +26,50 @@ Classic school-desk pen fighting reimagined as a fast-paced 2D physics duel for 
 | **Powerdrive** (at 100% Charge) | **Right-Click** (hold to aim crosshair, release to fire) | P1: `Q` / `E` · P2: `/` / `Shift` |
 | **Mute / Pause** | Top HUD buttons (`Escape` to pause) | Top HUD buttons |
 
+## Local Development
 
+```bash
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`.
+
+### Production Build Check
+
+```bash
+npm run lint
+npm run build
+npm start
+```
+
+## Push to GitHub
+
+Run these commands from the project root to push to a new GitHub repository:
+
+```bash
+git init
+git add .
+git commit -m "Initial commit: Pen Clash!"
+git branch -M main
+git remote add origin https://github.com/<YOUR_USERNAME>/pen-clash.git
+git push -u origin main
+```
+
+## Hosting Online
+
+### Option 1: Render / Railway (Recommended — Includes Online Multiplayer)
+
+Because Online Multiplayer uses the Express + WebSocket server (`server.ts`), deploying to a persistent Node host runs **all game modes** (Solo CPU, 2P Local, and Online Rooms) from one URL:
+
+1. Push this repo to GitHub.
+2. On **Render**, click **New + -> Blueprint** (auto-reads `render.yaml`) or create a **Web Service** with:
+   - **Build Command**: `npm install --include=dev && npm run build`
+   - **Start Command**: `npm start` (already sets `NODE_ENV=production`)
+   - **Health Check Path**: `/api/health`
+3. Your full-stack game and `/ws` multiplayer server will be live automatically.
+
+### Option 2: Vercel (Static Frontend)
 
 `vercel.json` is included for one-click import on Vercel:
 

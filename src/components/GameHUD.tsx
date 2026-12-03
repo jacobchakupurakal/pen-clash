@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Activity, Pause, Shield, Volume2, VolumeX, Zap } from 'lucide-react';
 import { getArenaById, getCpuLevel, getPenById } from '../data/catalog';
 import { HudSnapshot, MatchConfig, PlayerId, PlayerProfile } from '../types/game';
@@ -14,7 +15,7 @@ interface GameHUDProps {
   onTriggerSpecial?: (player: PlayerId) => void;
 }
 
-export function GameHUD({
+export const GameHUD = memo(function GameHUD({
   hud,
   config,
   profile,
@@ -54,7 +55,7 @@ export function GameHUD({
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3 sm:p-4">
       {/* Top Unobtrusive Match Bar */}
-      <header className="pointer-events-auto mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-xl border border-[#FAF6EE]/10 bg-[#1E1610]/90 px-3 py-2 shadow-lg backdrop-blur-sm sm:px-5">
+      <header className="pointer-events-auto mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-xl border border-[#FAF6EE]/10 bg-[#1E1610]/94 px-3 py-2 shadow-lg sm:px-5">
         {/* Player 1 Zone */}
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E11D48] font-display text-sm font-extrabold text-white">
@@ -100,7 +101,7 @@ export function GameHUD({
               {config.pacing === 'SIMULTANEOUS' && (
                 <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#FAF6EE]/15" title="Flick Stamina">
                   <div
-                    className="h-full bg-[#E11D48] transition-all duration-75"
+                    className="h-full bg-[#E11D48]"
                     style={{ width: `${Math.round(hud.p1Stamina)}%` }}
                   />
                 </div>
@@ -110,7 +111,7 @@ export function GameHUD({
                 title={`Powerdrive (${p1Pen.powerdrive.name}): ${Math.round(hud.p1SpecialCharge)}%`}
               >
                 <div
-                  className={`h-full transition-all duration-100 ${
+                  className={`h-full ${
                     hud.p1SpecialCharge >= 100 ? 'bg-[#FCD34D] animate-pulse' : 'bg-[#F59E0B]'
                   }`}
                   style={{ width: `${Math.min(100, Math.round(hud.p1SpecialCharge))}%` }}
@@ -216,7 +217,7 @@ export function GameHUD({
                 title={`Powerdrive (${p2Pen.powerdrive.name}): ${Math.round(hud.p2SpecialCharge)}%`}
               >
                 <div
-                  className={`h-full transition-all duration-100 ${
+                  className={`h-full ${
                     hud.p2SpecialCharge >= 100 ? 'bg-[#FCD34D] animate-pulse' : 'bg-[#F59E0B]'
                   }`}
                   style={{ width: `${Math.min(100, Math.round(hud.p2SpecialCharge))}%` }}
@@ -225,7 +226,7 @@ export function GameHUD({
               {config.pacing === 'SIMULTANEOUS' && (
                 <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#FAF6EE]/15" title="Flick Stamina">
                   <div
-                    className="h-full bg-[#2563EB] transition-all duration-75"
+                    className="h-full bg-[#2563EB]"
                     style={{ width: `${Math.round(hud.p2Stamina)}%` }}
                   />
                 </div>
@@ -261,7 +262,7 @@ export function GameHUD({
       </header>
 
       {/* Bottom Subtle Controls Hint */}
-      <footer className="mx-auto flex items-center gap-3 rounded-lg bg-[#1E1610]/80 px-4 py-1.5 text-xs text-[#D6C7B2] backdrop-blur-sm">
+      <footer className="mx-auto flex items-center gap-3 rounded-lg bg-[#1E1610]/90 px-4 py-1.5 text-xs text-[#D6C7B2]">
         <span>
           {config.mode === '2P_LOCAL' && config.pacing === 'SIMULTANEOUS'
             ? 'Keyboard Frenzy: P1 WASD + Space (Shift: Powerdrive) · P2 Arrows + Enter (R-Shift: Powerdrive)'
@@ -276,4 +277,4 @@ export function GameHUD({
       </footer>
     </div>
   );
-}
+});

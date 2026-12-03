@@ -1,0 +1,5 @@
+{
+  "summary":  "Updated server.ts with real-time 60Hz loop, 60Hz active WebSocket snapshots, TCP_NODELAY, ping/pong clock sync, input acks, dynamic PORT, and /api/health.",
+  "updatedAt":  "2026-12-03T18:42:27.225104520Z",
+  "userFacing":  true
+}

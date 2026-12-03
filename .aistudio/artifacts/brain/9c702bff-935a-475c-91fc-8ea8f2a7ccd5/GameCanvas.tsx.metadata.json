@@ -1,0 +1,5 @@
+{
+  "summary":  "Updated src/components/GameCanvas.tsx with buffered 60Hz snapshot interpolation, adaptive jitter buffer, optimistic local flick prediction, and HUD update deduplication.",
+  "updatedAt":  "2026-12-03T18:44:29.865814065Z",
+  "userFacing":  true
+}

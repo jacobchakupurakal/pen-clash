@@ -1,0 +1,5 @@
+{
+  "summary":  "Updated src/types/game.ts adding sequence numbers, serverTime timestamps, and per-player ackSeq fields to OnlineStateSync for smooth snapshot interpolation and local prediction.",
+  "updatedAt":  "2026-12-03T18:44:29.388262610Z",
+  "userFacing":  true
+}

@@ -17,6 +17,11 @@ class OnlineMultiplayerClient {
   private ws: WebSocket | null = null;
   private callbacks: OnlineCallbacks = {};
   private pendingQueue: unknown[] = [];
+  private clientSeq = 0;
+  private pingTimer: number | null = null;
+  private rttMs = 80;
+  private clockOffsetMs = 0;
+  private hasClockSync = false;
 
   public setCallbacks(cb: OnlineCallbacks): void {
     this.callbacks = cb;
@@ -24,6 +29,47 @@ class OnlineMultiplayerClient {
 
   public isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  public getRttMs(): number {
+    return this.rttMs;
+  }
+
+  public getClockOffsetMs(): number {
+    return this.clockOffsetMs;
+  }
+
+  public hasSyncedClock(): boolean {
+    return this.hasClockSync;
+  }
+
+  private sendPing(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'net:ping',
+          clientTs: Math.round(performance.now()),
+        })
+      );
+    }
+  }
+
+  private startPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+    }
+    this.sendPing();
+    window.setTimeout(() => this.sendPing(), 160);
+    window.setTimeout(() => this.sendPing(), 420);
+    this.pingTimer = window.setInterval(() => this.sendPing(), 2500);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.hasClockSync = false;
   }
 
   public connect(): Promise<boolean> {
@@ -67,6 +113,7 @@ class OnlineMultiplayerClient {
         socket.onopen = () => {
           window.clearTimeout(timeout);
           this.callbacks.onConnectionChange?.(true);
+          this.startPingLoop();
           while (this.pendingQueue.length > 0) {
             const payload = this.pendingQueue.shift();
             socket.send(JSON.stringify(payload));
@@ -85,8 +132,25 @@ class OnlineMultiplayerClient {
               sync?: OnlineStateSync;
               events?: OnlineNetEvent[];
               message?: string;
+              clientTs?: number;
+              serverTs?: number;
             };
-            if (msg.type === 'room:info' && msg.info) {
+            if (msg.type === 'net:pong') {
+              const now = performance.now();
+              const rtt = Math.max(1, now - (msg.clientTs ?? now));
+              const estimatedOffset = (msg.serverTs ?? 0) + rtt * 0.5 - now;
+              if (!this.hasClockSync) {
+                this.rttMs = rtt;
+                this.clockOffsetMs = estimatedOffset;
+                this.hasClockSync = true;
+              } else {
+                // Favor lowest-RTT samples so network spikes don't skew clock offset
+                const weight = rtt <= this.rttMs * 1.15 ? 0.35 : 0.08;
+                this.rttMs = this.rttMs * (1 - weight) + rtt * weight;
+                this.clockOffsetMs =
+                  this.clockOffsetMs * (1 - weight) + estimatedOffset * weight;
+              }
+            } else if (msg.type === 'room:info' && msg.info) {
               this.callbacks.onRoomInfo?.(msg.info);
             } else if (msg.type === 'state:sync' && msg.sync) {
               this.callbacks.onStateSync?.(msg.sync, msg.events ?? []);
@@ -102,6 +166,7 @@ class OnlineMultiplayerClient {
 
         socket.onerror = () => {
           window.clearTimeout(timeout);
+          this.stopPingLoop();
           this.callbacks.onConnectionChange?.(false);
           if (!settled) {
             settled = true;
@@ -111,6 +176,7 @@ class OnlineMultiplayerClient {
 
         socket.onclose = () => {
           this.ws = null;
+          this.stopPingLoop();
           this.callbacks.onConnectionChange?.(false);
         };
       } catch {
@@ -162,12 +228,28 @@ class OnlineMultiplayerClient {
     dirY: number,
     power: number,
     grabOffset?: { x: number; y: number }
-  ): void {
-    this.send({ type: 'room:flick', dirX, dirY, power, grabOffset });
+  ): number {
+    this.clientSeq += 1;
+    this.send({
+      type: 'room:flick',
+      dirX,
+      dirY,
+      power,
+      grabOffset,
+      clientSeq: this.clientSeq,
+    });
+    return this.clientSeq;
   }
 
-  public sendSpecial(targetX: number, targetY: number): void {
-    this.send({ type: 'room:special', targetX, targetY });
+  public sendSpecial(targetX: number, targetY: number): number {
+    this.clientSeq += 1;
+    this.send({
+      type: 'room:special',
+      targetX,
+      targetY,
+      clientSeq: this.clientSeq,
+    });
+    return this.clientSeq;
   }
 
   public leaveRoom(): void {

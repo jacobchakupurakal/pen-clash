@@ -1,0 +1,5 @@
+{
+  "summary":  "Updated src/sdk/OnlineClient.ts with ping/pong clock sync, clientSeq tracking, and optional VITE_WS_URL support.",
+  "updatedAt":  "2026-12-03T18:42:39.599981342Z",
+  "userFacing":  true
+}
